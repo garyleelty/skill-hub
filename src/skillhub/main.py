@@ -1,0 +1,145 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from prometheus_client import make_asgi_app
+
+from skillhub.cache import on_skill_changed
+from skillhub.config import get_settings
+from skillhub.database import close_db
+from skillhub.notify import register_listener, start_pg_notify_listener, stop_pg_notify_listener
+from skillhub.qdrant import close_qdrant, ensure_collection
+from skillhub.redis import close_redis
+from skillhub.routes import router
+from skillhub.worker import SkillLoader
+
+logger = logging.getLogger(__name__)
+
+_loader_task: asyncio.Task | None = None
+_notify_task: asyncio.Task | None = None
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global _loader_task, _notify_task
+
+    settings = get_settings()
+    logging.basicConfig(
+        level=logging.DEBUG if settings.debug else logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+
+    logger.info("SkillHub starting up (env=%s)", settings.environment)
+
+    try:
+        await ensure_collection()
+        logger.info("Qdrant collection ensured")
+    except Exception as e:
+        logger.warning("Qdrant collection init failed (will retry on demand): %s", e)
+
+    register_listener(on_skill_changed)
+
+    _notify_task = asyncio.create_task(start_pg_notify_listener())
+    logger.info("pg_notify listener task created")
+
+    loader = SkillLoader()
+    _loader_task = asyncio.create_task(loader.run_compensation_loop(interval=30))
+    logger.info("SkillLoader compensation loop started")
+
+    yield
+
+    logger.info("SkillHub shutting down")
+
+    if _loader_task:
+        _loader_task.cancel()
+    if _notify_task:
+        _notify_task.cancel()
+
+    await close_db()
+    await close_redis()
+    await close_qdrant()
+    await stop_pg_notify_listener()
+
+    logger.info("SkillHub shutdown complete")
+
+
+def create_app() -> FastAPI:
+    settings = get_settings()
+
+    app = FastAPI(
+        title=settings.app_name,
+        version="1.0.0",
+        description="SkillHub 语义路由引擎 - 高可用的 LLM Agent Skill 路由网关",
+        lifespan=lifespan,
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    app.include_router(router)
+
+    metrics_app = make_asgi_app()
+    app.mount("/metrics", metrics_app)
+
+    @app.get("/health")
+    async def health_check():
+        return {"status": "healthy", "service": "skillhub"}
+
+    @app.get("/ready")
+    async def readiness_check():
+        checks = {"postgres": False, "redis": False, "qdrant": False}
+        try:
+            from skillhub.database import get_session_factory
+            factory = get_session_factory()
+            async with factory() as session:
+                await session.execute(__import__("sqlalchemy").text("SELECT 1"))
+            checks["postgres"] = True
+        except Exception as e:
+            logger.warning("PostgreSQL health check failed: %s", e)
+
+        try:
+            from skillhub.redis import get_redis
+            r = await get_redis()
+            await r.ping()
+            checks["redis"] = True
+        except Exception as e:
+            logger.warning("Redis health check failed: %s", e)
+
+        try:
+            from skillhub.qdrant import get_qdrant
+            client = await get_qdrant()
+            await client.get_collections()
+            checks["qdrant"] = True
+        except Exception as e:
+            logger.warning("Qdrant health check failed: %s", e)
+
+        all_healthy = all(checks.values())
+        return {
+            "status": "ready" if all_healthy else "degraded",
+            "checks": checks,
+        }
+
+    return app
+
+
+app = create_app()
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(
+        "skillhub.main:app",
+        host="0.0.0.0",
+        port=8000,
+        reload=True,
+    )
