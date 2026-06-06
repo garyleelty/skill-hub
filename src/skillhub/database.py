@@ -43,7 +43,13 @@ async def get_db() -> AsyncSession:
 
 
 async def close_db():
-    global _engine
+    """关闭数据库连接池并清理资源
+
+    同时清理 _engine 和 _session_factory 以防止连接泄漏。
+    调用后，下次访问会重新创建连接。
+    """
+    global _engine, _session_factory
     if _engine is not None:
         await _engine.dispose()
         _engine = None
+    _session_factory = None

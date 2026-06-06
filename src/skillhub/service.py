@@ -20,11 +20,35 @@ def _compute_description_hash(manifest: SkillManifest) -> str:
 
 
 def _increment_version(current: str) -> str:
+    """内部版本号递增，默认 patch"""
+    return increment_version(current, "patch")
+
+
+def increment_version(current: str, part: str = "patch") -> str:
+    """语义化版本号递增
+
+    Args:
+        current: 当前版本号 (如 "1.0.0")
+        part: 要递增的部分 (patch/minor/major)
+
+    Returns:
+        递增后的版本号
+    """
     parts = current.split(".")
     if len(parts) != 3:
         return "1.0.1"
-    patch = int(parts[2]) + 1
-    return f"{parts[0]}.{parts[1]}.{patch}"
+
+    try:
+        major, minor, patch = int(parts[0]), int(parts[1]), int(parts[2])
+    except ValueError:
+        return "1.0.1"
+
+    if part == "major":
+        return f"{major + 1}.0.0"
+    elif part == "minor":
+        return f"{major}.{minor + 1}.0"
+    else:  # patch
+        return f"{major}.{minor}.{patch + 1}"
 
 
 class SkillService:

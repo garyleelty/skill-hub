@@ -9,7 +9,12 @@ from sqlalchemy import select
 from skillhub.cache import invalidate_skill_cache
 from skillhub.database import get_session_factory
 from skillhub.embedding import get_embedding
-from skillhub.metrics import CACHE_HIT_RATE, RETRIEVE_LATENCY, RETRIEVE_QPS
+from skillhub.metrics import (
+    CACHE_HIT_RATE,
+    RETRIEVE_LATENCY,
+    RETRIEVE_QPS,
+    send_dead_letter_alert,
+)
 from skillhub.models import SkillUpdateAudit
 from skillhub.qdrant import upsert_skill_vector
 
@@ -38,7 +43,8 @@ class SkillLoader:
 
             for audit in audits:
                 try:
-                    await self._sync_audit(audit, session)
+                    # 创建自己的 session 来同步
+                    await self._sync_audit(audit)
                     audit.vector_sync_status = "synced"
                     await session.commit()
                     logger.info(
@@ -50,6 +56,13 @@ class SkillLoader:
                     audit.retry_count += 1
                     if audit.retry_count >= 3:
                         audit.vector_sync_status = "dead_letter"
+                        # 发送死信队列告警
+                        send_dead_letter_alert(
+                            skill_id=audit.skill_id,
+                            audit_id=str(audit.id),
+                            retry_count=audit.retry_count,
+                            error=str(e),
+                        )
                         logger.error(
                             "Audit %s moved to dead letter queue", audit.id,
                         )
@@ -57,32 +70,38 @@ class SkillLoader:
                         audit.vector_sync_status = "partial"
                     await session.commit()
 
-    async def _sync_audit(self, audit: SkillUpdateAudit, session):
+    async def _sync_audit(self, audit: SkillUpdateAudit):
+        """同步审计记录到向量数据库
+
+        创建自己的 session 以避免外部 session 过期问题。
+        """
         from skillhub.models import Skill
 
-        stmt = select(Skill).where(Skill.skill_id == audit.skill_id)
-        result = await session.execute(stmt)
-        skill = result.scalar_one_or_none()
-        if skill is None:
-            return
+        factory = get_session_factory()
+        async with factory() as session:
+            stmt = select(Skill).where(Skill.skill_id == audit.skill_id)
+            result = await session.execute(stmt)
+            skill = result.scalar_one_or_none()
+            if skill is None:
+                return
 
-        if audit.operation_type in ("create", "update", "rollback"):
-            text_for_embedding = f"{skill.name}: {skill.description}"
-            if skill.trigger_phrases:
-                text_for_embedding += " " + " ".join(skill.trigger_phrases)
+            if audit.operation_type in ("create", "update", "rollback"):
+                text_for_embedding = f"{skill.name}: {skill.description}"
+                if skill.trigger_phrases:
+                    text_for_embedding += " " + " ".join(skill.trigger_phrases)
 
-            vector = await get_embedding(text_for_embedding)
-            payload = {
-                "skill_id": skill.skill_id,
-                "name": skill.name,
-                "description": skill.description,
-                "tags": skill.tags,
-                "invocation": skill.invocation_config,
-                "input_schema": skill.input_schema,
-            }
-            await upsert_skill_vector(skill.skill_id, vector, payload)
+                vector = await get_embedding(text_for_embedding)
+                payload = {
+                    "skill_id": skill.skill_id,
+                    "name": skill.name,
+                    "description": skill.description,
+                    "tags": skill.tags,
+                    "invocation": skill.invocation_config,
+                    "input_schema": skill.input_schema,
+                }
+                await upsert_skill_vector(skill.skill_id, vector, payload)
 
-        invalidate_skill_cache(skill.skill_id)
+            invalidate_skill_cache(skill.skill_id)
 
 
 class RetrieveService:

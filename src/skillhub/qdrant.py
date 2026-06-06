@@ -37,9 +37,16 @@ async def ensure_collection():
     if not exists:
         await client.create_collection(
             collection_name=settings.qdrant_collection,
-            vectors_config=VectorParams(size=1536, distance=Distance.COSINE),
+            vectors_config=VectorParams(
+                size=settings.qdrant_vector_dimension,
+                distance=Distance.COSINE,
+            ),
         )
-        logger.info("Created Qdrant collection '%s'", settings.qdrant_collection)
+        logger.info(
+            "Created Qdrant collection '%s' with dimension %d",
+            settings.qdrant_collection,
+            settings.qdrant_vector_dimension,
+        )
 
 
 async def upsert_skill_vector(skill_id: str, vector: list[float], payload: dict[str, Any]):

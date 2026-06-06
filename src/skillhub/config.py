@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     qdrant_url: str = "http://localhost:6333"
     qdrant_collection: str = "skills"
+    qdrant_vector_dimension: int = 1536
 
     openai_api_key: str = ""
     openai_embedding_model: str = "text-embedding-ada-002"
@@ -31,6 +32,10 @@ class Settings(BaseSettings):
 
     circuit_breaker_threshold: int = 5
     circuit_breaker_timeout: int = 30
+
+    # 限流配置
+    rate_limit_per_minute: int = 100
+    rate_limit_burst: int = 20
 
 
 @lru_cache

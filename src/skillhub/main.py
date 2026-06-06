@@ -11,6 +11,7 @@ from prometheus_client import make_asgi_app
 from skillhub.cache import on_skill_changed
 from skillhub.config import get_settings
 from skillhub.database import close_db
+from skillhub.middleware import RateLimitMiddleware
 from skillhub.notify import register_listener, start_pg_notify_listener, stop_pg_notify_listener
 from skillhub.qdrant import close_qdrant, ensure_collection
 from skillhub.redis import close_redis
@@ -84,6 +85,9 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    # 添加限流中间件
+    app.add_middleware(RateLimitMiddleware)
 
     app.include_router(router)
 

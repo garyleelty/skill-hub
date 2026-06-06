@@ -59,6 +59,23 @@ class EmbeddingCircuitBreaker:
             return False
         return True
 
+    def get_state(self) -> dict[str, Any]:
+        """获取熔断器状态，用于 Redis 持久化"""
+        return {
+            "state": self.state,
+            "failure_count": self.failure_count,
+            "last_failure_time": self.last_failure_time,
+        }
+
+    def set_state(self, state: dict[str, Any]) -> None:
+        """从字典恢复熔断器状态"""
+        self.state = state.get("state", "closed")
+        self.failure_count = state.get("failure_count", 0)
+        self.last_failure_time = state.get("last_failure_time", 0)
+        CIRCUIT_BREAKER_STATE.labels(service="embedding").set(
+            {"closed": 0, "half_open": 0.5, "open": 1}.get(self.state, 0)
+        )
+
 
 circuit_breaker = EmbeddingCircuitBreaker()
 
