@@ -7,8 +7,9 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from prometheus_client import make_asgi_app
+from sqlalchemy import text
 
-from skillhub.cache import on_skill_changed
+from skillhub.cache import on_skill_changed_async
 from skillhub.config import get_settings
 from skillhub.database import close_db
 from skillhub.middleware import RateLimitMiddleware
@@ -19,6 +20,9 @@ from skillhub.routes import router
 from skillhub.worker import SkillLoader
 
 logger = logging.getLogger(__name__)
+
+#: 应用版本号，与 pyproject.toml / CHANGELOG.md 保持一致
+APP_VERSION = "1.1.0"
 
 _loader_task: asyncio.Task | None = None
 _notify_task: asyncio.Task | None = None
@@ -37,18 +41,25 @@ async def lifespan(app: FastAPI):
     logger.info("SkillHub starting up (env=%s)", settings.environment)
 
     try:
-        await ensure_collection()
-        logger.info("Qdrant collection ensured")
+        if settings.auto_create_collection:
+            await ensure_collection()
+            logger.info("Qdrant collection ensured")
+        else:
+            logger.info(
+                "Skipping Qdrant collection creation (auto_create_collection=false)",
+            )
     except Exception as e:
         logger.warning("Qdrant collection init failed (will retry on demand): %s", e)
 
-    register_listener(on_skill_changed)
+    register_listener(on_skill_changed_async)
 
     _notify_task = asyncio.create_task(start_pg_notify_listener())
     logger.info("pg_notify listener task created")
 
     loader = SkillLoader()
-    _loader_task = asyncio.create_task(loader.run_compensation_loop(interval=30))
+    _loader_task = asyncio.create_task(
+        loader.run_compensation_loop(interval=settings.compensation_interval_seconds)
+    )
     logger.info("SkillLoader compensation loop started")
 
     yield
@@ -73,15 +84,15 @@ def create_app() -> FastAPI:
 
     app = FastAPI(
         title=settings.app_name,
-        version="1.0.0",
+        version=APP_VERSION,
         description="SkillHub 语义路由引擎 - 高可用的 LLM Agent Skill 路由网关",
         lifespan=lifespan,
     )
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
+        allow_origins=settings.cors_origins,
+        allow_credentials=settings.cors_allow_credentials,
         allow_methods=["*"],
         allow_headers=["*"],
     )
@@ -105,7 +116,7 @@ def create_app() -> FastAPI:
             from skillhub.database import get_session_factory
             factory = get_session_factory()
             async with factory() as session:
-                await session.execute(__import__("sqlalchemy").text("SELECT 1"))
+                await session.execute(text("SELECT 1"))
             checks["postgres"] = True
         except Exception as e:
             logger.warning("PostgreSQL health check failed: %s", e)

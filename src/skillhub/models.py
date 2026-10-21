@@ -1,11 +1,21 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 
-from sqlalchemy import DateTime, Index, String, Text
+from sqlalchemy import Boolean, DateTime, Index, String, Text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+def utcnow() -> datetime:
+    """返回 **naive** 的 UTC 时间。
+
+    表里的时间列都是 ``DateTime``（不带时区），如果塞入带时区的 datetime，
+    PostgreSQL 会按 ``timestamptz`` 处理并产生时区偏移。因此这里显式去掉
+    tzinfo，语义与已废弃的 ``datetime.utcnow()`` 完全一致。
+    """
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
 class Base(DeclarativeBase):
@@ -35,10 +45,10 @@ class Skill(Base):
         String(50), nullable=False, default="active",
     )
     created_at: Mapped[datetime] = mapped_column(
-        DateTime, default=datetime.utcnow,
+        DateTime, default=utcnow,
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow,
+        DateTime, default=utcnow, onupdate=utcnow,
     )
 
     __table_args__ = (
@@ -58,7 +68,7 @@ class SkillVersion(Base):
     status: Mapped[str] = mapped_column(
         String(50), nullable=False, default="staging",
     )
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
     __table_args__ = (
         Index("ix_skill_versions_skill_version", "skill_id", "version", unique=True),
@@ -81,8 +91,41 @@ class SkillUpdateAudit(Base):
         String(50), default="pending",
     )
     retry_count: Mapped[int] = mapped_column(default=0)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
     __table_args__ = (
         Index("ix_audits_vector_sync", "vector_sync_status"),
+    )
+
+
+class SkillFeedback(Base):
+    """技能执行反馈（闭环数据）。
+
+    每条记录代表一次技能执行结果，用于计算成功率并对检索结果做正向加权。
+    """
+
+    __tablename__ = "skill_feedback"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4,
+    )
+    skill_id: Mapped[str] = mapped_column(
+        String(255), nullable=False, index=True,
+    )
+    request_id: Mapped[str | None] = mapped_column(
+        String(255), nullable=True, index=True,
+    )
+    chosen_skill_id: Mapped[str | None] = mapped_column(
+        String(255), nullable=True,
+    )
+    execution_success: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True,
+    )
+    comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=utcnow,
+    )
+
+    __table_args__ = (
+        Index("ix_skill_feedback_skill_created", "skill_id", "created_at"),
     )

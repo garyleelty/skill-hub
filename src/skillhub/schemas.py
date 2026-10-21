@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import uuid
+from datetime import datetime
+
 from pydantic import BaseModel, Field
 
 
@@ -61,6 +64,65 @@ class FeedbackRequest(BaseModel):
     request_id: str
     chosen_skill_id: str | None = None
     execution_success: bool = True
+    comment: str | None = None
+
+
+class FeedbackResponse(BaseModel):
+    """已落库的反馈记录。"""
+
+    id: str | uuid.UUID
+    skill_id: str
+    request_id: str | None = None
+    chosen_skill_id: str | None = None
+    execution_success: bool = True
+    comment: str | None = None
+    created_at: datetime | None = None
+
+
+class SkillVersionInfo(BaseModel):
+    """技能的某个历史版本。"""
+
+    skill_id: str = ""
+    version: str = ""
+    status: str | None = None
+    manifest: dict | None = None
+    created_at: datetime | None = None
+
+
+class AuditInfo(BaseModel):
+    """技能的更新审计记录。"""
+
+    id: str | uuid.UUID | None = None
+    skill_id: str = ""
+    operation_type: str = ""
+    from_version: str | None = None
+    to_version: str | None = None
+    operator: str | None = None
+    change_reason: str | None = None
+    vector_sync_status: str | None = None
+    retry_count: int = 0
+    created_at: datetime | None = None
+
+
+class FeedbackSummary(BaseModel):
+    """某个技能的反馈聚合结果。"""
+
+    skill_id: str
+    total: int = 0
+    success_count: int = 0
+    success_rate: float = 0.0
+
+
+class SkillStats(BaseModel):
+    """全局技能统计。"""
+
+    total_skills: int = 0
+    active_skills: int = 0
+    deprecated_skills: int = 0
+    total_versions: int = 0
+    total_audits: int = 0
+    total_feedback: int = 0
+    feedback_success_rate: float = 0.0
 
 
 class RollbackRequest(BaseModel):

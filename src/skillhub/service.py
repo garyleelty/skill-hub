@@ -2,16 +2,52 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from datetime import datetime
+import uuid
+from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from skillhub.config import get_settings
 from skillhub.metrics import UPDATE_TOTAL
-from skillhub.models import Skill, SkillUpdateAudit, SkillVersion
-from skillhub.schemas import RollbackResponse, SkillManifest, SkillRegisterResponse
+from skillhub.models import (
+    Skill,
+    SkillFeedback,
+    SkillUpdateAudit,
+    SkillVersion,
+    utcnow,
+)
+from skillhub.schemas import (
+    FeedbackSummary,
+    RollbackResponse,
+    SkillManifest,
+    SkillRegisterResponse,
+    SkillStats,
+)
 
 logger = logging.getLogger(__name__)
+
+
+def _row_value(row: Any, index: int, name: str, default: Any = None) -> Any:
+    """从查询结果行中安全取值。
+
+    兼容三种形态：SQLAlchemy ``Row``（支持 ``_mapping`` / 下标）、
+    纯序列（测试替身）以及普通对象（属性访问）。
+    """
+    if row is None:
+        return default
+    mapping = getattr(row, "_mapping", None)
+    if mapping is not None:
+        try:
+            if name in mapping:
+                return mapping[name]
+        except TypeError:
+            pass
+    try:
+        return row[index]
+    except (TypeError, IndexError, KeyError):
+        pass
+    return getattr(row, name, default)
 
 
 def _compute_description_hash(manifest: SkillManifest) -> str:
@@ -134,7 +170,7 @@ class SkillService:
         existing.input_schema = manifest.input_schema
         existing.current_version = to_version
         existing.description_hash = new_hash
-        existing.updated_at = datetime.utcnow()
+        existing.updated_at = utcnow()
 
         version = SkillVersion(
             skill_id=skill_id,
@@ -196,7 +232,7 @@ class SkillService:
         skill.invocation_config = manifest.get("invocation", skill.invocation_config)
         skill.input_schema = manifest.get("input_schema", skill.input_schema)
         skill.current_version = target_version
-        skill.updated_at = datetime.utcnow()
+        skill.updated_at = utcnow()
 
         audit = SkillUpdateAudit(
             skill_id=skill_id,
@@ -218,8 +254,19 @@ class SkillService:
             status="success",
         )
 
-    async def get_skill(self, skill_id: str) -> Skill | None:
-        stmt = select(Skill).where(Skill.skill_id == skill_id, Skill.status == "active")
+    async def get_skill(
+        self,
+        skill_id: str,
+        include_deprecated: bool = True,
+    ) -> Skill | None:
+        """按业务 ID 获取技能。
+
+        ``include_deprecated`` 默认为 ``True``：已废弃的技能仍然需要能够按 ID
+        访问（例如查看历史版本、审计或反馈），只是不会再被检索命中。
+        """
+        stmt = select(Skill).where(Skill.skill_id == skill_id)
+        if not include_deprecated:
+            stmt = stmt.where(Skill.status == "active")
         result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
 
@@ -230,13 +277,144 @@ class SkillService:
         offset: int = 0,
         limit: int = 50,
     ) -> list[Skill]:
-        stmt = select(Skill).offset(offset).limit(limit)
+        stmt = select(Skill)
+        if status:
+            stmt = stmt.where(Skill.status == status)
+        if tag:
+            stmt = stmt.where(Skill.tags.contains([tag]))
+        stmt = stmt.offset(offset).limit(limit)
+        result = await self.session.execute(stmt)
+        return list(result.scalars().all())
+
+    async def count_skills(
+        self,
+        status: str | None = None,
+        tag: str | None = None,
+    ) -> int:
+        """统计满足过滤条件的技能总数（不受分页影响）。"""
+        stmt = select(func.count(Skill.id))
         if status:
             stmt = stmt.where(Skill.status == status)
         if tag:
             stmt = stmt.where(Skill.tags.contains([tag]))
         result = await self.session.execute(stmt)
+        value = result.scalar_one_or_none()
+        return int(value) if value is not None else 0
+
+    async def list_versions(self, skill_id: str, limit: int = 50) -> list[SkillVersion]:
+        """列出技能的版本历史（按创建时间倒序）。"""
+        stmt = (
+            select(SkillVersion)
+            .where(SkillVersion.skill_id == skill_id)
+            .order_by(SkillVersion.created_at.desc(), SkillVersion.version.desc())
+            .limit(limit)
+        )
+        result = await self.session.execute(stmt)
         return list(result.scalars().all())
+
+    async def list_audits(
+        self,
+        skill_id: str,
+        limit: int = 50,
+    ) -> list[SkillUpdateAudit]:
+        """列出技能的更新审计（按创建时间倒序）。"""
+        stmt = (
+            select(SkillUpdateAudit)
+            .where(SkillUpdateAudit.skill_id == skill_id)
+            .order_by(SkillUpdateAudit.created_at.desc())
+            .limit(limit)
+        )
+        result = await self.session.execute(stmt)
+        return list(result.scalars().all())
+
+    async def record_feedback(
+        self,
+        skill_id: str,
+        request_id: str,
+        chosen_skill_id: str | None = None,
+        execution_success: bool = True,
+        comment: str | None = None,
+    ) -> SkillFeedback:
+        """记录一条技能执行反馈。"""
+        feedback = SkillFeedback(
+            id=uuid.uuid4(),
+            skill_id=skill_id,
+            request_id=request_id,
+            chosen_skill_id=chosen_skill_id,
+            execution_success=execution_success,
+            comment=comment,
+            created_at=utcnow(),
+        )
+        self.session.add(feedback)
+        await self.session.flush()
+        return feedback
+
+    async def get_feedback_summary(self, skill_id: str) -> FeedbackSummary:
+        """聚合某个技能的历史反馈（总数 / 成功数 / 成功率）。"""
+        stmt = select(
+            func.count(SkillFeedback.id),
+            func.sum(case((SkillFeedback.execution_success.is_(True), 1), else_=0)),
+        ).where(SkillFeedback.skill_id == skill_id)
+        result = await self.session.execute(stmt)
+        row = result.one_or_none()
+        total = int(_row_value(row, 0, "total", 0) or 0)
+        success_count = int(_row_value(row, 1, "success_count", 0) or 0)
+        success_rate = success_count / total if total else 0.0
+        return FeedbackSummary(
+            skill_id=skill_id,
+            total=total,
+            success_count=success_count,
+            success_rate=success_rate,
+        )
+
+    async def get_stats(self) -> SkillStats:
+        """全局统计：技能 / 版本 / 审计 / 反馈。"""
+        stmt = select(Skill.status, func.count(Skill.id)).group_by(Skill.status)
+        result = await self.session.execute(stmt)
+        total_skills = 0
+        active_skills = 0
+        deprecated_skills = 0
+        for row in result.all():
+            status = _row_value(row, 0, "status")
+            count = int(_row_value(row, 1, "count", 0) or 0)
+            total_skills += count
+            if status == "active":
+                active_skills += count
+            elif status == "deprecated":
+                deprecated_skills += count
+
+        total_versions = await self._count(SkillVersion)
+        total_audits = await self._count(SkillUpdateAudit)
+        total_feedback = await self._count(SkillFeedback)
+
+        success_count = 0
+        stmt = select(
+            SkillFeedback.execution_success,
+            func.count(SkillFeedback.id),
+        ).group_by(SkillFeedback.execution_success)
+        result = await self.session.execute(stmt)
+        for row in result.all():
+            if _row_value(row, 0, "execution_success"):
+                success_count += int(_row_value(row, 1, "count", 0) or 0)
+
+        return SkillStats(
+            total_skills=total_skills,
+            active_skills=active_skills,
+            deprecated_skills=deprecated_skills,
+            total_versions=total_versions,
+            total_audits=total_audits,
+            total_feedback=total_feedback,
+            feedback_success_rate=(
+                success_count / total_feedback if total_feedback else 0.0
+            ),
+        )
+
+    async def _count(self, model) -> int:
+        """统计某个表的行数。"""
+        stmt = select(func.count(model.id))
+        result = await self.session.execute(stmt)
+        value = result.scalar_one_or_none()
+        return int(value) if value is not None else 0
 
     async def deprecate_skill(self, skill_id: str) -> bool:
         stmt = select(Skill).where(Skill.skill_id == skill_id)
@@ -245,14 +423,15 @@ class SkillService:
         if skill is None:
             return False
         skill.status = "deprecated"
-        skill.updated_at = datetime.utcnow()
+        skill.updated_at = utcnow()
         await self.session.flush()
         return True
 
     async def get_pending_audits(self) -> list[SkillUpdateAudit]:
+        max_retries = get_settings().compensation_max_retries
         stmt = select(SkillUpdateAudit).where(
             SkillUpdateAudit.vector_sync_status.in_(["pending", "partial"]),
-            SkillUpdateAudit.retry_count < 3,
+            SkillUpdateAudit.retry_count < max_retries,
         ).order_by(SkillUpdateAudit.created_at)
         result = await self.session.execute(stmt)
         return list(result.scalars().all())
@@ -266,14 +445,18 @@ class SkillService:
             await self.session.flush()
 
     async def mark_audit_failed(self, audit_id):
+        max_retries = get_settings().compensation_max_retries
         stmt = select(SkillUpdateAudit).where(SkillUpdateAudit.id == audit_id)
         result = await self.session.execute(stmt)
         audit = result.scalar_one_or_none()
         if audit:
             audit.retry_count += 1
-            if audit.retry_count >= 3:
+            if audit.retry_count >= max_retries:
                 audit.vector_sync_status = "dead_letter"
-                logger.error("Audit %s moved to dead letter queue after 3 retries", audit_id)
+                logger.error(
+                    "Audit %s moved to dead letter queue after %d retries",
+                    audit_id, max_retries,
+                )
             else:
                 audit.vector_sync_status = "partial"
             await self.session.flush()

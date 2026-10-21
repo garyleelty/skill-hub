@@ -1,30 +1,88 @@
-version: "3.8"
+# SkillHub —— 本地 / 单机部署编排
+#
+# 使用前请先准备环境变量文件：
+#   cp .env.example .env
+#
+# .env 中的 SKILLHUB_DATABASE_URL / REDIS_URL / QDRANT_URL 指向 localhost，
+# 供本机直接运行服务时使用；compose 会用容器网络内的地址覆盖这三项，
+# 其余配置（API Key、限流、缓存等）仍从 .env 读取。
+
+name: skillhub
 
 services:
+  # --------------------------------------------------------------------
+  # 数据库迁移：一次性任务，成功后 skillhub-api 才会启动
+  # --------------------------------------------------------------------
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: skillhub:latest
+    env_file:
+      - .env
+    environment:
+      SKILLHUB_DATABASE_URL: postgresql+asyncpg://skillhub:skillhub@postgres:5432/skillhub
+    # 覆盖镜像 entrypoint（镜像默认会先跑一次迁移），这里只执行一次
+    entrypoint: ["/bin/sh", "-c", "exec \"$@\"", "--"]
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  # --------------------------------------------------------------------
+  # API 服务
+  # --------------------------------------------------------------------
   skillhub-api:
     build:
       context: .
       dockerfile: Dockerfile
+    image: skillhub:latest
+    env_file:
+      - .env
+    environment:
+      # 容器网络内的服务地址
+      SKILLHUB_DATABASE_URL: postgresql+asyncpg://skillhub:skillhub@postgres:5432/skillhub
+      SKILLHUB_REDIS_URL: redis://redis:6379/0
+      SKILLHUB_QDRANT_URL: http://qdrant:6333
+    # 迁移由上面的 migrate 服务负责，这里跳过 entrypoint 中的 alembic 步骤，
+    # 避免多个副本同时争抢 DDL 锁。
+    entrypoint: ["/bin/sh", "-c", "exec \"$@\"", "--"]
+    command:
+      - uvicorn
+      - skillhub.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --workers
+      - "1"
     deploy:
       replicas: 3
       resources:
         limits:
           cpus: "2.0"
           memory: 4G
-    environment:
-      SKILLHUB_DATABASE_URL: postgresql+asyncpg://skillhub:skillhub@postgres:5432/skillhub
-      SKILLHUB_REDIS_URL: redis://redis:6379/0
-      SKILLHUB_QDRANT_URL: http://qdrant:6333
-      SKILLHUB_OPENAI_API_KEY: ${OPENAI_API_KEY}
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
       qdrant:
-        condition: service_started
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
     restart: unless-stopped
 
+  # --------------------------------------------------------------------
+  # PostgreSQL —— 系统真源
+  # --------------------------------------------------------------------
   postgres:
     image: postgres:15-alpine
     environment:
@@ -40,7 +98,11 @@ services:
       interval: 5s
       timeout: 5s
       retries: 5
+    restart: unless-stopped
 
+  # --------------------------------------------------------------------
+  # Qdrant —— 向量库
+  # --------------------------------------------------------------------
   qdrant:
     image: qdrant/qdrant:latest
     ports:
@@ -48,7 +110,18 @@ services:
       - "6334:6334"
     volumes:
       - qdrant_data:/qdrant/storage
+    healthcheck:
+      # 镜像内不一定带 curl，用 bash 的 /dev/tcp 探测 6333 端口
+      test: ["CMD-SHELL", "bash -c ':> /dev/tcp/127.0.0.1/6333' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
 
+  # --------------------------------------------------------------------
+  # Redis —— 缓存 / 分布式锁 / 变更通知
+  # --------------------------------------------------------------------
   redis:
     image: redis:7-alpine
     ports:
@@ -60,7 +133,11 @@ services:
       interval: 5s
       timeout: 5s
       retries: 5
+    restart: unless-stopped
 
+  # --------------------------------------------------------------------
+  # Nginx —— 反向代理 + 检索接口限流
+  # --------------------------------------------------------------------
   nginx:
     image: nginx:alpine
     ports:
