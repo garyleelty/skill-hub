@@ -4,9 +4,9 @@ import asyncio
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 from fastapi.middleware.cors import CORSMiddleware
-from prometheus_client import make_asgi_app
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from sqlalchemy import text
 
 from skillhub.cache import on_skill_changed_async
@@ -102,8 +102,16 @@ def create_app() -> FastAPI:
 
     app.include_router(router)
 
-    metrics_app = make_asgi_app()
-    app.mount("/metrics", metrics_app)
+    # Prometheus 指标端点。
+    # 这里刻意不用 app.mount("/metrics", make_asgi_app())：Starlette 的 mount 会把
+    # "/metrics" 307 重定向到 "/metrics/"，导致每次抓取都多一次跳转（不跟随重定向的
+    # 采集器会直接失败）。直接暴露一个路由返回 exposition 文本更稳。
+    @app.get("/metrics", include_in_schema=False)
+    async def metrics():
+        return Response(
+            content=generate_latest(),
+            media_type=CONTENT_TYPE_LATEST,
+        )
 
     @app.get("/health")
     async def health_check():

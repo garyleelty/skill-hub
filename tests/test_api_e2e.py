@@ -333,6 +333,13 @@ def test_metrics_endpoint_exposed(client):
     assert "skillhub" in resp.text
 
 
+def test_metrics_endpoint_does_not_redirect(client):
+    """/metrics 必须直接返回 200，而不是 307 重定向到 /metrics/。"""
+    resp = client.get("/metrics", follow_redirects=False)
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/plain")
+
+
 def test_redis_change_event_published_on_update(client, service, fake_redis: FakeRedis):
     payload = {
         "manifest": {
